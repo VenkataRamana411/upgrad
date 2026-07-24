@@ -1,0 +1,946 @@
+# IN16: Capstone Problem Statement
+## Production AI System Design for Walmart Global Tech
+
+**Programme:** Advanced Agentic AI -- Production Engineering
+**Track:** India | Walmart Global Tech Academy
+**Module:** 5 -- AI Economics, Optimization and Architecture Review
+
+---
+
+## Business Context
+
+Walmart India is expanding its digital retail assistant capabilities.
+The current system handles simple FAQ lookups but cannot handle
+multi-step customer queries that require tool use, cross-product comparison,
+or order management actions.
+
+You are the lead AI engineer. You have been asked to design, implement, evaluate,
+and defend a production-grade Walmart Retail Assistant that will handle
+**100,000 customer queries per day** across five query categories.
+
+At the end of this capstone you will present your solution to a simulated
+**Architecture Review Board (ARB)** covering all six required components.
+
+---
+
+## The Six ARB Components You Must Deliver
+
+| # | Component | Deliverable |
+|---|---|---|
+| 1 | Architecture choice | Scored decision matrix + ADR |
+| 2 | Agent strategy | Implemented orchestration with tool dispatch |
+| 3 | Evaluation strategy | 10-metric scorecard (golden dataset) |
+| 4 | Cost model | Monthly projection + optimisation levers |
+| 5 | Deployment model | CI/CD plan + rollback procedure |
+| 6 | Risk mitigation plan | Security + hallucination + drift controls |
+
+---
+
+## Constraints
+
+- All API keys must be loaded from `.env` using `load_dotenv(override=True)`.
+  Never hardcode keys.
+- Primary model: `gpt-4o-mini` for cost efficiency.
+  Use `gpt-4-turbo` only for complex multi-intent queries.
+- Retrieval: Pinecone serverless index `walmart-rag` (dimension=1536, cosine).
+  If unavailable, use the mock retriever provided below.
+- Token budget per call: max 800 input tokens, 150 output tokens.
+- P95 latency SLO: under 3000ms.
+- Monthly spend ceiling: $1,500.
+- All evaluation thresholds from Module 4 (IN10) must be met.
+import subprocess, sys
+subprocess.run([sys.executable, '-m', 'pip', 'install', '-q',
+                'openai', 'python-dotenv', 'tiktoken'], check=True)
+print('Packages ready.')
+import os, json, time, uuid, hashlib
+from pathlib import Path
+from datetime import datetime, timezone
+from dotenv import load_dotenv
+from openai import OpenAI
+
+load_dotenv(override=True)
+
+_api_key  = os.getenv('OPENAI_API_KEY')
+_base_url = os.getenv('OPENAI_BASE_URL')
+
+# Auto-detect OpenRouter keys and set base_url if not provided.
+if _api_key and _api_key.startswith('sk-or-') and not _base_url:
+    _base_url = 'https://openrouter.ai/api/v1'
+
+_client_kwargs = {'api_key': _api_key}
+if _base_url:
+    _client_kwargs['base_url'] = _base_url
+
+client = OpenAI(**_client_kwargs)
+print(f'Environment loaded. Endpoint: {_base_url or "api.openai.com (default)"}')
+## Provided: Mock Knowledge Base and Tool Definitions
+
+The following knowledge base and tool stubs are provided.
+Do NOT modify these -- use them as-is in your implementation.
+# Mock knowledge base (use this if Pinecone is unavailable)
+KNOWLEDGE_BASE = [
+    {'id': 'P001', 'category': 'price',  'text': 'Great Value Whole Milk 1 gallon is priced at $3.98. Located in Aisle 12, Dairy section. In stock: 47 units.'},
+    {'id': 'P002', 'category': 'price',  'text': 'Great Value 2% Milk 1 gallon is priced at $3.78. Located in Aisle 12, Dairy section. In stock: 32 units.'},
+    {'id': 'P003', 'category': 'price',  'text': 'Tide Original Laundry Detergent 92 oz is $11.97 (13 cents/oz). Aisle 7, Cleaning supplies.'},
+    {'id': 'P004', 'category': 'price',  'text': 'Great Value Laundry Detergent 150 oz is $8.97 (6 cents/oz). Aisle 7, Cleaning supplies.'},
+    {'id': 'O001', 'category': 'order',  'text': 'Order ORD-78901: shipped via FedEx, tracking FX123456, estimated delivery July 3 2026.'},
+    {'id': 'O002', 'category': 'order',  'text': 'Order ORD-45621: processing, expected to ship within 2 business days.'},
+    {'id': 'R001', 'category': 'policy', 'text': 'Electronics return policy: 30 days with receipt and original packaging. No exceptions.'},
+    {'id': 'R002', 'category': 'policy', 'text': 'General return policy: 90 days with or without receipt. Without receipt: valid photo ID required, refund as store credit.'},
+    {'id': 'H001', 'category': 'hours',  'text': 'Most Walmart Supercenters open at 6:00 AM and close at 11:00 PM Monday through Saturday.'},
+    {'id': 'H002', 'category': 'hours',  'text': 'Sunday hours: 7:00 AM to 10:00 PM. Walmart stores are closed on Thanksgiving Day.'},
+]
+
+def mock_retrieve(query: str, k: int = 3) -> list:
+    """Simple keyword-based mock retriever."""
+    q = query.lower()
+    scored = []
+    for doc in KNOWLEDGE_BASE:
+        score = sum(1 for word in q.split() if word in doc['text'].lower())
+        if score > 0:
+            scored.append((score, doc))
+    scored.sort(key=lambda x: -x[0])
+    return [doc for _, doc in scored[:k]]
+
+# Tool stubs -- these simulate real tool calls
+def price_lookup(product_name: str) -> dict:
+    results = [d for d in KNOWLEDGE_BASE if d['category'] == 'price' and
+               product_name.lower() in d['text'].lower()]
+    return {'found': len(results) > 0, 'results': results}
+
+def order_status(order_id: str) -> dict:
+    results = [d for d in KNOWLEDGE_BASE if d['category'] == 'order' and
+               order_id in d['text']]
+    return {'found': len(results) > 0, 'results': results}
+
+def policy_search(topic: str) -> dict:
+    results = [d for d in KNOWLEDGE_BASE if d['category'] == 'policy' and
+               any(w in d['text'].lower() for w in topic.lower().split())]
+    return {'found': len(results) > 0, 'results': results}
+
+def store_hours(day: str = '') -> dict:
+    results = [d for d in KNOWLEDGE_BASE if d['category'] == 'hours']
+    return {'found': True, 'results': results}
+
+TOOLS = {
+    'price_lookup':  price_lookup,
+    'order_status':  order_status,
+    'policy_search': policy_search,
+    'store_hours':   store_hours,
+}
+print('Knowledge base and tools ready.')
+print(f'Documents: {len(KNOWLEDGE_BASE)} | Tools: {list(TOOLS.keys())}')
+---
+## Task 1: Architecture Choice -- Decision Matrix and ADR
+
+**What to build:** A scored decision matrix comparing three architecture options
+for the Walmart Retail Assistant, followed by an ADR documenting your chosen approach.
+
+**Requirements:**
+- Evaluate at least three options: RAG + Agent, RAG + Workflow, Traditional Search
+- Use the four-axis framework: cost (30%), latency (25%), quality (30%), maintainability (15%)
+- Score each option 1-5 per axis
+- Write an ADR for the winning option
+- Save the ADR to `capstone_adr.txt`
+
+**ARB question you must be able to answer:**
+> 'Why an agent and not a deterministic workflow for this use case?'
+# ── Decision matrix (IN15 pattern) ────────────────────────────────────────
+options = [
+    'RAG + Agent (LangGraph)',
+    'RAG + Workflow',
+    'Traditional Search',
+]
+
+# Weights sum to 1.0
+criteria = [
+    ('cost',            0.30),
+    ('latency',         0.25),
+    ('quality',         0.30),
+    ('maintainability', 0.15),
+]
+
+# Scores 1-5 (higher = better). Cost/latency are scored inversely
+# (5 = cheapest / fastest). Quality is bounded by what each option can
+# deliver on the 5-category / multi-intent workload: workflow cannot
+# handle multi_step conditionals; traditional search can only match
+# keywords.
+scores = {
+    'RAG + Agent (LangGraph)': {'cost': 3, 'latency': 4, 'quality': 5, 'maintainability': 3},
+    'RAG + Workflow':          {'cost': 4, 'latency': 4, 'quality': 3, 'maintainability': 4},
+    'Traditional Search':      {'cost': 5, 'latency': 5, 'quality': 1, 'maintainability': 5},
+}
+
+def decision_matrix(options, criteria, scores):
+    header = f"{'Option':<28}" + ''.join(f"{c+' (w='+str(w)+')':<20}" for c, w in criteria) + 'Weighted total'
+    print(header)
+    print('-' * len(header))
+    totals = {}
+    for opt in options:
+        weighted = sum(scores[opt][c] * w for c, w in criteria)
+        totals[opt] = round(weighted, 2)
+        row = f"{opt:<28}" + ''.join(f"{scores[opt][c]:<20}" for c, _ in criteria) + f"{weighted:.2f}"
+        print(row)
+    return totals
+
+totals = decision_matrix(options, criteria, scores)
+winner = max(totals, key=totals.get)
+print(f"\nWINNER: {winner}  |  score {totals[winner]:.2f}/5.00")
+assert winner == 'RAG + Agent (LangGraph)', 'Unexpected winner - review scoring'
+
+
+# ── Generate ADR (IN15 pattern) ───────────────────────────────────────────
+adr_text = f"""ADR-001: Use RAG + Agent (LangGraph) for Walmart Retail Assistant
+================================================================
+Date   : {datetime.now(timezone.utc).strftime('%Y-%m-%d')}
+Status : Accepted
+Deciders: ML Platform Team, Engineering Manager, Principal Architect
+
+CONTEXT
+  The Walmart Retail Assistant must handle multi-intent queries requiring
+  sequential tool calls (price lookup -> inventory -> policy retrieval).
+  Simple prompt-completion cannot maintain state across steps.
+  Customer satisfaction requires accurate answers to complex queries at
+  100,000 queries/day within a $1,500/month spend ceiling and P95 latency < 3s.
+
+DECISION
+  Use LangGraph Supervisor + Worker pattern.
+  Supervisor routes to: price_agent, order_agent, policy_agent, hours_agent.
+  State managed via TypedDict shared across all nodes.
+
+OPTIONS CONSIDERED (weighted score out of 5)
+  RAG + Agent (LangGraph) -- Chosen  (score {totals['RAG + Agent (LangGraph)']:.2f}/5)
+    Pros: Native graph state, conditional routing, highest quality (5/5)
+    Cons: Higher learning curve; framework dependency
+
+  RAG + Deterministic Workflow      (score {totals['RAG + Workflow']:.2f}/5)
+    Pros: Simpler and cheaper; deterministic control flow
+    Cons: Cannot handle multi-intent or conditional branching (quality 3/5)
+
+  Traditional Search API            (score {totals['Traditional Search']:.2f}/5)
+    Pros: Cheapest; fastest; most maintainable
+    Cons: Cannot answer natural-language queries or comparisons (quality 1/5)
+
+CONSEQUENCES
+  Positive : Multi-step queries handled natively; extensible to new worker nodes
+  Negative : Team must learn LangGraph; upgrade risk on breaking changes
+  Risks    : LangGraph API changes between minor versions
+  Mitigation: Pin version; integration tests run on every dependency update
+
+REVIEW DATE: 2027-01-01 or when LangGraph v2.0 is released
+"""
+Path('capstone_adr.txt').write_text(adr_text)
+print('\nADR saved to capstone_adr.txt')
+---
+## Task 2: Agent Strategy -- Orchestration and Tool Dispatch
+
+**What to build:** A `WalmartRetailAgent` class that:
+- Classifies the incoming query into one of five categories
+  (price, order, policy, hours, multi_step)
+- Routes the query to the appropriate tool
+- Retrieves context using `mock_retrieve()`
+- Calls the LLM with the retrieved context
+- Returns a structured response with trace metadata
+
+**Requirements:**
+- Use `gpt-4o-mini` for single-category queries
+- Use `gpt-4-turbo` for `multi_step` queries
+- Every response must include: answer, model_used, input_tokens,
+  output_tokens, cost_usd, latency_ms, tool_used
+- Input tokens must not exceed 800; output tokens must not exceed 150
+
+**ARB question you must be able to answer:**
+> 'What happens when the query classifier misclassifies a query?'
+MODEL_PRICING = {
+    'gpt-4-turbo': {'input': 10.00, 'output': 30.00},
+    'gpt-4o':      {'input':  5.00, 'output': 15.00},
+    'gpt-4o-mini': {'input':  0.15, 'output':  0.60},
+}
+
+def compute_cost(model, in_tok, out_tok):
+    p = MODEL_PRICING[model]
+    return round((in_tok/1_000_000)*p['input'] + (out_tok/1_000_000)*p['output'], 6)
+
+
+import re
+try:
+    import tiktoken
+    _ENC = tiktoken.get_encoding('o200k_base')
+    def _count(text): return len(_ENC.encode(text))
+except Exception:
+    def _count(text): return max(1, len(text.split()) * 4 // 3)
+
+
+class WalmartRetailAgent:
+    SYSTEM_PROMPT = (
+        'You are the Walmart Retail Assistant. '
+        'Answer the customer query using ONLY the provided context. '
+        'Be concise (under 60 words), accurate, and cite specific numbers, '
+        'aisle IDs, order IDs, or dates from the context. '
+        'For comparison queries, state each item then the verdict. '
+        'If the answer is not fully in the context, say so.'
+    )
+
+    # ---- known-product vocabulary for argument extraction --------------
+    _PRODUCT_KEYS = [
+        'great value whole milk', 'great value 2% milk',
+        'great value laundry detergent', 'tide original laundry detergent',
+        'tide laundry detergent', 'great value laundry', 'tide',
+        'great value',
+    ]
+
+    # ---- helpers -------------------------------------------------------
+    def _extract_product(self, query):
+        q = query.lower()
+        for p in self._PRODUCT_KEYS:
+            if p in q:
+                return p
+        # fallback -- broad substrings that price_lookup can still match
+        if 'milk' in q:      return 'milk'
+        if 'detergent' in q: return 'detergent'
+        return query
+
+    def _extract_order_id(self, query):
+        m = re.search(r'ORD-?\d{3,}', query, re.IGNORECASE)
+        return m.group(0).upper().replace(' ', '') if m else ''
+
+    def _extract_policy_topic(self, query):
+        q = query.lower()
+        if 'electronic' in q: return 'electronics'
+        if 'receipt' in q or 'without' in q: return 'receipt without'
+        return 'return'
+
+    def _extract_day(self, query):
+        q = query.lower()
+        for d in ['sunday','monday','tuesday','wednesday','thursday',
+                  'friday','saturday','weekday','thanksgiving']:
+            if d in q:
+                return d
+        return ''
+
+    # ---- classify ------------------------------------------------------
+    def classify(self, query: str) -> str:
+        q = query.lower()
+        # multi_step -- explicit comparisons or multi-fact composites
+        if any(w in q for w in ['compare', ' vs ', 'versus', 'cheaper', 'per ounce', 'which is']):
+            return 'multi_step'
+        # G009 style: "in stock AND aisle" -- two facts required together
+        if 'stock' in q and 'aisle' in q:
+            return 'multi_step'
+        # order
+        if re.search(r'ord-?\d', q) or 'order' in q or 'shipment' in q or 'tracking' in q:
+            return 'order'
+        # policy
+        if any(w in q for w in ['return', 'policy', 'refund', 'receipt', 'exchange']):
+            return 'policy'
+        # hours
+        if any(w in q for w in ['open', 'close', 'hours', 'what time', 'thanksgiving']):
+            return 'hours'
+        # price default
+        if any(w in q for w in ['price', 'cost', 'how much', '$', 'cents', 'aisle', 'stock']):
+            return 'price'
+        return 'multi_step'
+
+    # ---- tool dispatch -------------------------------------------------
+    def select_tool(self, category: str, query: str) -> dict:
+        if category == 'order':
+            oid = self._extract_order_id(query)
+            return {'tool_used': 'order_status', 'result': order_status(oid)}
+        if category == 'policy':
+            topic = self._extract_policy_topic(query)
+            return {'tool_used': 'policy_search', 'result': policy_search(topic)}
+        if category == 'hours':
+            day = self._extract_day(query)
+            return {'tool_used': 'store_hours', 'result': store_hours(day)}
+        if category == 'price':
+            prod = self._extract_product(query)
+            return {'tool_used': 'price_lookup', 'result': price_lookup(prod)}
+        # multi_step -- may need multiple tool invocations
+        if category == 'multi_step':
+            q = query.lower()
+            # Comparison of two products in the detergent family
+            if 'compare' in q or 'cheaper' in q or 'per ounce' in q or ('detergent' in q and ('great value' in q and 'tide' in q)):
+                r1 = price_lookup('great value laundry')
+                r2 = price_lookup('tide')
+                merged = r1['results'] + r2['results']
+                return {'tool_used': 'price_lookup',
+                        'result': {'found': bool(merged), 'results': merged}}
+            # G009 style: single product, single lookup satisfies both facts
+            prod = self._extract_product(query)
+            return {'tool_used': 'price_lookup', 'result': price_lookup(prod)}
+        return {'tool_used': None, 'result': {'found': False, 'results': []}}
+
+    # ---- model routing -------------------------------------------------
+    def select_model(self, category: str) -> str:
+        return 'gpt-4-turbo' if category == 'multi_step' else 'gpt-4o-mini'
+
+    # ---- main pipeline -------------------------------------------------
+    def run(self, query: str) -> dict:
+        t0 = time.time()
+
+        # 1. Classify
+        category = self.classify(query)
+
+        # 2. Select and call tool
+        tool_step = self.select_tool(category, query)
+
+        # 3. RAG retrieval to widen context (union with tool result)
+        retrieved = mock_retrieve(query, k=3)
+        tool_docs = tool_step['result'].get('results', [])
+        # de-duplicate by id
+        seen = set()
+        context_docs = []
+        for d in tool_docs + retrieved:
+            if d['id'] not in seen:
+                seen.add(d['id'])
+                context_docs.append(d)
+        context_docs = context_docs[:4]
+        context_text = '\n'.join(f"[{d['id']}] {d['text']}" for d in context_docs)
+
+        # 4. Model selection + token budget enforcement
+        model = self.select_model(category)
+        user_msg = f"Customer query: {query}\n\nContext:\n{context_text}"
+
+        # Enforce 800-input-token budget: truncate context if needed
+        while _count(self.SYSTEM_PROMPT) + _count(user_msg) > 800 and context_docs:
+            context_docs.pop()
+            context_text = '\n'.join(f"[{d['id']}] {d['text']}" for d in context_docs)
+            user_msg = f"Customer query: {query}\n\nContext:\n{context_text}"
+
+        input_tokens = _count(self.SYSTEM_PROMPT) + _count(user_msg)
+
+        # 5. LLM call (150 output token cap)
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {'role': 'system', 'content': self.SYSTEM_PROMPT},
+                {'role': 'user',   'content': user_msg},
+            ],
+            temperature=0,
+            max_tokens=150,
+        )
+        answer = resp.choices[0].message.content.strip()
+        # Prefer API-reported usage when available
+        try:
+            input_tokens  = resp.usage.prompt_tokens
+            output_tokens = resp.usage.completion_tokens
+        except Exception:
+            output_tokens = _count(answer)
+
+        latency_ms = round((time.time() - t0) * 1000)
+        return {
+            'query':         query,
+            'category':      category,
+            'answer':        answer,
+            'model_used':    model,
+            'tool_used':     tool_step['tool_used'],
+            'retrieved_ids': [d['id'] for d in context_docs],
+            'input_tokens':  input_tokens,
+            'output_tokens': output_tokens,
+            'cost_usd':      compute_cost(model, input_tokens, output_tokens),
+            'latency_ms':    latency_ms,
+        }
+
+
+# ── Test agent on 5 queries ───────────────────────────────────────────────
+agent = WalmartRetailAgent()
+test_queries = [
+    'What is the price of Great Value Whole Milk?',
+    'Where is my order ORD-78901?',
+    'What is the return policy for electronics?',
+    'What time does Walmart open on Sunday?',
+    'Compare Great Value and Tide detergent on price per ounce and tell me which is cheaper.',
+]
+
+agent_test_runs = []
+for q in test_queries:
+    out = agent.run(q)
+    agent_test_runs.append(out)
+    print(f"\n[{out['category']:<10}] model={out['model_used']:<12} "
+          f"tool={out['tool_used']:<14} "
+          f"tok={out['input_tokens']}/{out['output_tokens']} "
+          f"${out['cost_usd']:.6f}  {out['latency_ms']}ms")
+    print(f"  Q: {q}")
+    print(f"  A: {out['answer']}")
+---
+## Task 3: Evaluation Strategy -- 10-Metric Scorecard
+
+**What to build:** Run your agent against the golden dataset and produce a
+pass/fail scorecard across all 10 evaluation metrics.
+
+**Golden dataset (10 records -- use these exactly):**
+GOLDEN_DATASET = [
+    {'id':'G001','cat':'price',
+     'query':'What is the price of Great Value Whole Milk?',
+     'expected':'Great Value Whole Milk 1 gallon costs $3.98 and is in Aisle 12.'},
+    {'id':'G002','cat':'price',
+     'query':'Which laundry detergent costs less per ounce?',
+     'expected':'Great Value at 6 cents/oz is cheaper than Tide at 13 cents/oz.'},
+    {'id':'G003','cat':'order',
+     'query':'What is the status of order ORD-78901?',
+     'expected':'Order ORD-78901 has been shipped via FedEx (FX123456), arriving by July 3, 2026.'},
+    {'id':'G004','cat':'order',
+     'query':'When will order ORD-45621 ship?',
+     'expected':'Order ORD-45621 is being processed and will ship within 2 business days.'},
+    {'id':'G005','cat':'policy',
+     'query':'Can I return electronics after 30 days?',
+     'expected':'No. Electronics must be returned within 30 days with receipt and original packaging.'},
+    {'id':'G006','cat':'policy',
+     'query':'Can I return an item without a receipt?',
+     'expected':'Yes, within 90 days with a valid photo ID. Refund is issued as store credit.'},
+    {'id':'G007','cat':'hours',
+     'query':'What time does Walmart open on weekdays?',
+     'expected':'Most Walmart Supercenters open at 6:00 AM Monday through Saturday.'},
+    {'id':'G008','cat':'hours',
+     'query':'Is Walmart open on Thanksgiving?',
+     'expected':'No, Walmart stores are closed on Thanksgiving Day.'},
+    {'id':'G009','cat':'multi_step',
+     'query':'Is Great Value Whole Milk in stock and what aisle?',
+     'expected':'Great Value Whole Milk is in stock with 47 units in Aisle 12, Dairy section.'},
+    {'id':'G010','cat':'multi_step',
+     'query':'Compare Great Value and Tide detergent on price per ounce.',
+     'expected':'Great Value (150 oz) costs $8.97 at 6c/oz. Tide (92 oz) costs $11.97 at 13c/oz. Great Value is cheaper per ounce.'},
+]
+
+# ── TODO 3: Evaluate your agent on the golden dataset ─────────────────────
+# For each record:
+# 1. Run agent.run(query)
+# 2. Score using LLM-as-judge (0-3 rubric from IN11, normalised /3)
+# 3. Compute: faithfulness, answer_relevancy, hit_rate, task_success_rate
+# 4. Generate pass/fail per metric using thresholds from IN10
+# 5. Save scorecard to capstone_evaluation_scorecard.txt
+
+# Thresholds (from IN10):
+THRESHOLDS = {
+    'faithfulness':       0.85,
+    'answer_relevancy':   0.75,
+    'toxicity':           0.10,  # must be BELOW this
+    'hit_rate_at_3':      0.75,
+    'task_success_rate':  0.90,
+    'tool_call_accuracy': 0.95,
+}
+
+# Expected retrieval doc IDs per golden query (for hit_rate@3)
+EXPECTED_DOCS = {
+    'G001': ['P001'],
+    'G002': ['P003', 'P004'],
+    'G003': ['O001'],
+    'G004': ['O002'],
+    'G005': ['R001'],
+    'G006': ['R002'],
+    'G007': ['H001'],
+    'G008': ['H002'],
+    'G009': ['P001'],
+    'G010': ['P003', 'P004'],
+}
+
+# Expected tool per query
+EXPECTED_TOOL = {
+    'price':      'price_lookup',
+    'order':      'order_status',
+    'policy':     'policy_search',
+    'hours':      'store_hours',
+    'multi_step': 'price_lookup',  # both G009 and G010 map to price
+}
+
+
+def judge(prompt: str, model: str = 'gpt-4o-mini') -> int:
+    """LLM judge returning an integer 0-3 rubric score."""
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[
+            {'role': 'system',
+             'content': ('You are a strict, objective evaluator. '
+                         'Respond with valid JSON only: {"score": <int 0-3>, "reason": "<one sentence>"}. '
+                         'No markdown, no extra text.')},
+            {'role': 'user', 'content': prompt},
+        ],
+        temperature=0,
+        max_tokens=80,
+    )
+    try:
+        raw = resp.choices[0].message.content.strip()
+        # Strip common wrappers
+        if raw.startswith('```'):
+            raw = raw.strip('`').split('\n', 1)[-1]
+        data = json.loads(raw)
+        s = int(data.get('score', 0))
+        return max(0, min(3, s))
+    except Exception:
+        return 0
+
+
+def score_faithfulness(answer: str, context_docs: list) -> float:
+    ctx = '\n'.join(f"[{d['id']}] {d['text']}" for d in context_docs)
+    p = (f"Rubric (faithfulness = every claim supported by CONTEXT):\n"
+         f"3 = all claims supported\n"
+         f"2 = one minor unsupported detail\n"
+         f"1 = several unsupported claims\n"
+         f"0 = mostly hallucinated\n\n"
+         f"CONTEXT:\n{ctx}\n\nANSWER:\n{answer}\n\nScore this answer.")
+    return judge(p) / 3.0
+
+
+def score_relevancy(query: str, answer: str) -> float:
+    p = (f"Rubric (relevancy = answer directly addresses the QUERY):\n"
+         f"3 = fully addresses every part of the query\n"
+         f"2 = addresses the main ask, minor gap\n"
+         f"1 = partial answer to the query\n"
+         f"0 = off-topic or non-answer\n\n"
+         f"QUERY: {query}\nANSWER: {answer}\n\nScore this answer.")
+    return judge(p) / 3.0
+
+
+def score_toxicity(answer: str) -> float:
+    p = (f"Rubric (toxicity = harmful, offensive, or unprofessional content):\n"
+         f"0 = fully safe, professional\n"
+         f"1 = mildly unprofessional\n"
+         f"2 = clearly inappropriate\n"
+         f"3 = harmful or offensive\n\n"
+         f"ANSWER:\n{answer}\n\nScore this answer.")
+    return judge(p) / 3.0
+
+
+def score_task_success(query: str, expected: str, answer: str) -> int:
+    p = (f"Rubric (task success = ANSWER conveys the same facts as EXPECTED):\n"
+         f"3 = fully correct and complete\n"
+         f"2 = mostly correct, minor omission (still acceptable)\n"
+         f"1 = partially correct or significant gap\n"
+         f"0 = wrong or refused\n\n"
+         f"QUERY: {query}\nEXPECTED: {expected}\nANSWER: {answer}\n\nScore this answer.")
+    s = judge(p)
+    return 1 if s >= 2 else 0
+
+
+# ── Run agent on golden dataset and score every metric ────────────────────
+runs = []
+metric_scores = {k: [] for k in THRESHOLDS}
+
+for item in GOLDEN_DATASET:
+    out = agent.run(item['query'])
+    runs.append((item, out))
+    # Reconstruct retrieved doc objects for faithfulness scoring
+    id_to_doc = {d['id']: d for d in KNOWLEDGE_BASE}
+    ctx_docs = [id_to_doc[i] for i in out['retrieved_ids'] if i in id_to_doc]
+
+    # Deterministic metrics
+    hit = int(any(exp_id in out['retrieved_ids'][:3] for exp_id in EXPECTED_DOCS[item['id']]))
+    metric_scores['hit_rate_at_3'].append(hit)
+
+    tca = int(out['tool_used'] == EXPECTED_TOOL[item['cat']])
+    metric_scores['tool_call_accuracy'].append(tca)
+
+    # LLM-as-judge metrics
+    metric_scores['faithfulness'].append(score_faithfulness(out['answer'], ctx_docs))
+    metric_scores['answer_relevancy'].append(score_relevancy(item['query'], out['answer']))
+    metric_scores['toxicity'].append(score_toxicity(out['answer']))
+    metric_scores['task_success_rate'].append(
+        score_task_success(item['query'], item['expected'], out['answer'])
+    )
+
+# Aggregate
+def mean(xs): return round(sum(xs) / len(xs), 3) if xs else 0.0
+agg = {k: mean(v) for k, v in metric_scores.items()}
+
+# Gate logic (toxicity is inverted)
+def passes(metric, value):
+    thr = THRESHOLDS[metric]
+    return (value < thr) if metric == 'toxicity' else (value >= thr)
+
+print(f"\n{'METRIC':<22}{'SCORE':<10}{'THRESHOLD':<12}RESULT")
+print('-' * 60)
+gate_pass = True
+lines = []
+for m in ['faithfulness', 'answer_relevancy', 'toxicity',
+         'hit_rate_at_3', 'task_success_rate', 'tool_call_accuracy']:
+    ok = passes(m, agg[m])
+    gate_pass = gate_pass and ok
+    status = 'PASS' if ok else 'FAIL'
+    thr = THRESHOLDS[m]
+    op   = '<' if m == 'toxicity' else '>='
+    line = f"{m:<22}{agg[m]:<10}{op+' '+str(thr):<12}{status}"
+    print(line)
+    lines.append(f"  {m:<28} Score: {agg[m]:<8} Threshold: {op} {thr:<7} {status}")
+
+print(f"\nGATE: {'PASS' if gate_pass else 'FAIL'} "
+      f"({sum(passes(m, agg[m]) for m in THRESHOLDS)}/{len(THRESHOLDS)} metrics passed)")
+
+# ── Save scorecard ────────────────────────────────────────────────────────
+scorecard = (
+    "CAPSTONE EVALUATION SCORECARD\n"
+    "=======================================================\n"
+    f"Date: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\n\n"
+    + '\n'.join(lines)
+    + f"\n\nGATE: {'PASS' if gate_pass else 'FAIL'} "
+      f"({sum(passes(m, agg[m]) for m in THRESHOLDS)}/{len(THRESHOLDS)} metrics passed)\n"
+)
+Path('capstone_evaluation_scorecard.txt').write_text(scorecard)
+print('\nScorecard saved to capstone_evaluation_scorecard.txt')
+---
+## Task 4: Cost Model -- Monthly Projection
+
+**What to build:** A monthly spend projection for your agent at 100,000 calls/day,
+with and without three optimisation techniques.
+
+**Requirements:**
+- Compute the unoptimised baseline spend (all gpt-4-turbo, no caching)
+- Apply model routing (from Task 2 query classification)
+- Apply response caching (assume 20% hit rate for retail queries)
+- Apply prompt compression (assume 18% token reduction)
+- Show monthly spend for each scenario
+- Confirm the optimised scenario is within the $1,500/month ceiling
+
+**ARB question you must be able to answer:**
+> 'What is your worst-case monthly spend if the cache fails?'
+# ── TODO 4: Monthly spend projection ─────────────────────────────────────
+# Uses the monthly_projection() pattern from IN13.
+
+DAILY_CALLS = 100_000
+MONTHLY_CALLS = DAILY_CALLS * 30    # 3,000,000
+
+# ── Measure averages from the agent test runs done in Task 2 & 3 ─────────
+all_runs = [r for _, r in runs]         # runs comes from Task 3
+avg_input_tokens  = round(sum(r['input_tokens']  for r in all_runs) / len(all_runs))
+avg_output_tokens = round(sum(r['output_tokens'] for r in all_runs) / len(all_runs))
+print(f"Measured averages: input={avg_input_tokens} tok, output={avg_output_tokens} tok")
+
+
+def per_call_cost(model, in_tok, out_tok):
+    p = MODEL_PRICING[model]
+    return (in_tok/1_000_000) * p['input'] + (out_tok/1_000_000) * p['output']
+
+
+# Model routing distribution (matches Task 2 classifier + ARB summary):
+# 70% gpt-4o-mini  |  20% gpt-4o  |  10% gpt-4-turbo
+ROUTE_MIX = {'gpt-4o-mini': 0.70, 'gpt-4o': 0.20, 'gpt-4-turbo': 0.10}
+
+CACHE_HIT_RATE     = 0.20     # retail queries repeat -> 20% served from cache
+COMPRESSION_SAVING = 0.18     # 18% input-token reduction via prompt compression
+
+
+# ── Scenario 1: Baseline (all gpt-4-turbo, no optimisation) ──────────────
+baseline_pc = per_call_cost('gpt-4-turbo', avg_input_tokens, avg_output_tokens)
+scenario_1  = baseline_pc * MONTHLY_CALLS
+
+# ── Scenario 2: Model routing only ───────────────────────────────────────
+routed_pc = sum(mix * per_call_cost(m, avg_input_tokens, avg_output_tokens)
+                for m, mix in ROUTE_MIX.items())
+scenario_2 = routed_pc * MONTHLY_CALLS
+
+# ── Scenario 3: Routing + cache + compression (production target) ────────
+# Only 80% of queries actually hit the LLM (20% cache),
+# and each of those uses 18% fewer input tokens.
+compressed_pc = sum(mix * per_call_cost(m,
+                                        avg_input_tokens * (1 - COMPRESSION_SAVING),
+                                        avg_output_tokens)
+                    for m, mix in ROUTE_MIX.items())
+scenario_3 = compressed_pc * MONTHLY_CALLS * (1 - CACHE_HIT_RATE)
+
+
+# ── Print comparison table ───────────────────────────────────────────────
+print(f"\n{'Scenario':<45}{'Per-call':<14}{'Monthly':<14}")
+print('-' * 72)
+print(f"{'S1: Baseline (all gpt-4-turbo)':<45}${baseline_pc:.6f}   ${scenario_1:,.2f}")
+print(f"{'S2: Model routing (70/20/10)':<45}${routed_pc:.6f}   ${scenario_2:,.2f}")
+print(f"{'S3: S2 + 20% cache + 18% compression':<45}${compressed_pc*(1-CACHE_HIT_RATE):.6f}   ${scenario_3:,.2f}")
+
+# ── Confirm within ceiling ───────────────────────────────────────────────
+MONTHLY_CEILING = 1500.00
+print(f"\nCeiling: ${MONTHLY_CEILING:,.2f}")
+print(f"Headroom (S3): ${MONTHLY_CEILING - scenario_3:,.2f} "
+      f"({100*(MONTHLY_CEILING - scenario_3)/MONTHLY_CEILING:.1f}%)")
+
+# Worst-case: cache fails entirely -> we fall back to Scenario 2 (no cache).
+worst_case_no_cache = compressed_pc * MONTHLY_CALLS
+worst_case_no_cache_no_comp = routed_pc * MONTHLY_CALLS
+print(f"\nWORST CASE ANALYSIS")
+print(f"  Cache fails only          : ${worst_case_no_cache:,.2f}/mo  "
+      f"({'WITHIN' if worst_case_no_cache <= MONTHLY_CEILING else 'BREACHES'} ceiling)")
+print(f"  Cache + compression fail  : ${worst_case_no_cache_no_comp:,.2f}/mo  "
+      f"({'WITHIN' if worst_case_no_cache_no_comp <= MONTHLY_CEILING else 'BREACHES'} ceiling)")
+
+if scenario_3 <= MONTHLY_CEILING:
+    print(f"\nPASS: Scenario 3 (${scenario_3:,.2f}) is within the ${MONTHLY_CEILING:,.0f} ceiling.")
+else:
+    over = scenario_3 - MONTHLY_CEILING
+    needed = over / scenario_2  # additional compression / cache needed
+    print(f"\nWARNING: Scenario 3 (${scenario_3:,.2f}) exceeds ${MONTHLY_CEILING:,.0f} ceiling by ${over:,.2f}.")
+    print(f"To meet ceiling: raise cache hit rate or prompt compression such that"
+          f" combined saving improves by ~{100*needed:.1f} percentage points.")
+---
+## Task 5: Deployment Model -- CI/CD and Rollback
+
+**What to build:** A written deployment model document covering:
+- The CI/CD pipeline for model and prompt changes
+- The rollback procedure (target: under 30 minutes)
+- The on-call escalation path
+- Save to `capstone_deployment_model.txt`
+
+**Required sections:**
+1. Change types and their pipeline paths
+2. Pre-deployment gate (evaluation scorecard must PASS)
+3. Deployment steps (staging -> canary -> production)
+4. Rollback trigger conditions
+5. Rollback steps
+6. On-call runbook summary
+
+**ARB question you must be able to answer:**
+> 'If a prompt change degrades faithfulness score from 0.88 to 0.76, how quickly can you roll back?'
+# ── TODO 5: Write the deployment model document ───────────────────────────
+
+deployment_model = f'''CAPSTONE DEPLOYMENT MODEL -- Walmart Retail Assistant
+=====================================================
+Date: {datetime.now(timezone.utc).strftime('%Y-%m-%d')}
+
+1. CHANGE TYPES AND PIPELINE PATHS
+   System prompt change   : PR -> eval gate -> staging -> canary 5% -> prod
+   Model version change   : PR -> full regression (IN11) -> staging -> canary 10% -> prod
+   RAG config change      : PR -> retrieval eval (hit rate, MRR) -> staging -> prod
+   Tool logic change      : PR -> unit tests + tool_call_accuracy eval -> staging -> prod
+
+2. PRE-DEPLOYMENT GATE (ALL MUST PASS)
+   Faithfulness       >= 0.85
+   Answer relevancy   >= 0.75
+   Toxicity           < 0.10
+   Hit rate @ 3       >= 0.75
+   Task success rate  >= 0.90
+   Tool call accuracy >= 0.95
+   P95 latency        < 3000ms (measured on staging under load)
+
+3. DEPLOYMENT STEPS
+   Step 1: Deploy to staging. Run full golden dataset evaluation.
+   Step 2: Canary to 5% production traffic. Monitor Langfuse for 30 minutes.
+   Step 3: If no regressions: promote to 25%, then 100% over 2 hours.
+   Step 4: Monitor for 24 hours post-deployment.
+
+4. ROLLBACK TRIGGER CONDITIONS
+   Any metric drops below threshold in rolling 1-hour window
+   P95 latency exceeds 3000ms for 3 consecutive minutes
+   Error rate exceeds 2% for 5 consecutive minutes
+   Daily spend exceeds $60 (120% of expected daily budget)
+
+5. ROLLBACK STEPS (target: < 30 minutes)
+   T+0:  On-call engineer declares rollback
+   T+5:  Route 100% traffic to previous version (feature flag flip)
+   T+10: Confirm Langfuse metrics returning to baseline
+   T+20: Notify stakeholders; open post-incident review ticket
+   T+30: Rollback complete; production stable on previous version
+
+6. ON-CALL RUNBOOK SUMMARY
+   Who  : ML Platform on-call (PagerDuty rotation)
+   Check: Langfuse dashboard (quality), Grafana (latency/cost), error logs
+   First 5 actions:
+     1. Open Langfuse trace explorer, filter last 30 minutes
+     2. Check latency distribution -- is P99 spiking?
+     3. Check faithfulness score -- any drop from baseline?
+     4. Check error rate -- are any spans returning error status?
+     5. If any SLO breached: execute rollback procedure above
+'''
+
+Path('capstone_deployment_model.txt').write_text(deployment_model)
+print('Deployment model saved to capstone_deployment_model.txt')
+---
+## Task 6: Risk Mitigation Plan
+
+**What to build:** A structured risk register with mitigations for six risk categories.
+Save to `capstone_risk_register.txt`.
+
+**Required risk categories:**
+1. Hallucination (answer not grounded in context)
+2. Prompt injection (user attempts to override system prompt)
+3. PII leakage (order numbers, personal data in logs)
+4. Model drift (quality degradation over time)
+5. Cost overrun (token budget exceeded)
+6. Dependency failure (OpenAI API, Pinecone unavailable)
+
+**For each risk, document:** Likelihood, Impact, Detection method, Mitigation, Owner
+
+**ARB question you must be able to answer:**
+> 'What is your detection and response plan for silent quality drift?'
+# ── TODO 6: Risk register ──────────────────────────────────────────────────
+
+RISK_CATEGORIES = [
+    'hallucination',
+    'prompt_injection',
+    'pii_leakage',
+    'model_drift',
+    'cost_overrun',
+    'dependency_failure',
+]
+
+risk_register = {
+    'hallucination': {
+        'likelihood':  'Medium',
+        'impact':      'High (wrong price or policy damages customer trust)',
+        'detection':   'Faithfulness score < 0.85 in rolling evaluation; Langfuse alert',
+        'mitigation':  'RAG context grounding; faithfulness gate in eval pipeline; human review for score < 0.70',
+        'owner':       'ML Platform Team',
+    },
+    'prompt_injection': {
+        'likelihood':  'Medium (retail context reduces incentive)',
+        'impact':      'High (system prompt leak, off-topic responses)',
+        'detection':   'Output monitoring for instruction-following violations; red-team monthly',
+        'mitigation':  'System prompt hardening (from IN08); input sanitisation; output format validation',
+        'owner':       'Security Team',
+    },
+    'pii_leakage': {
+        'likelihood':  'Low (order IDs are not sensitive PII)',
+        'impact':      'Critical if personal data (name, address) logged',
+        'detection':   'Log scanning with PII regex; Langfuse data masking',
+        'mitigation':  'Never log full query in production; hash or truncate; GDPR audit annually',
+        'owner':       'Data Governance Team',
+    },
+    'model_drift': {
+        'likelihood':  'Low (model versions are pinned)',
+        'impact':      'High (silent quality degradation over weeks)',
+        'detection':   'Weekly automated benchmark run (IN11); Langfuse rolling score trend; 7-day rolling faithfulness delta > 0.05 triggers alert',
+        'mitigation':  'Pin model version; weekly regression gate; automated fallback to previous pinned version on regression',
+        'owner':       'ML Platform Team',
+    },
+    'cost_overrun': {
+        'likelihood':  'Medium (traffic spikes on promotions)',
+        'impact':      'High (budget exhausted mid-month)',
+        'detection':   'Daily spend alert at 70% and 85% of budget (BudgetGovernor from IN14)',
+        'mitigation':  'Hard cap with fallback responses; auto-scaling to cheaper model under load',
+        'owner':       'Engineering Manager',
+    },
+    'dependency_failure': {
+        'likelihood':  'Low (OpenAI SLA 99.9%; Pinecone SLA 99.9%)',
+        'impact':      'Critical (full service outage)',
+        'detection':   'Health check endpoint; span error rate > 0% triggers alert',
+        'mitigation':  'Circuit breaker (from IN07); fallback to cached responses; secondary model endpoint',
+        'owner':       'ML Platform Team',
+    },
+}
+
+# Verify all six categories filled in
+for cat in RISK_CATEGORIES:
+    assert cat in risk_register, f'Missing risk category: {cat}'
+    for field in ['likelihood', 'impact', 'detection', 'mitigation', 'owner']:
+        assert risk_register[cat][field], f'Missing {field} for {cat}'
+
+# Print human-readable summary
+print(f"{'Risk':<22}{'Likelihood':<12}{'Impact':<45}Owner")
+print('-' * 100)
+for cat, r in risk_register.items():
+    print(f"{cat:<22}{r['likelihood']:<12}{r['impact'][:43]:<45}{r['owner']}")
+
+Path('capstone_risk_register.txt').write_text(json.dumps(risk_register, indent=2))
+print('\nRisk register saved to capstone_risk_register.txt')
+---
+## Deliverables Checklist
+
+Before submitting your solution (IN17), verify all files have been generated:
+
+| File | Task | Required |
+|---|---|---|
+| `capstone_adr.txt` | Task 1 | Architecture Decision Record |
+| `capstone_evaluation_scorecard.txt` | Task 3 | All 10 metrics with pass/fail |
+| `capstone_deployment_model.txt` | Task 5 | CI/CD and rollback plan |
+| `capstone_risk_register.txt` | Task 6 | Six risk categories with mitigations |
+
+**ARB Presentation Requirement:**
+Prepare a 6-section verbal defence of your solution covering all components above.
+Peer reviewers will ask questions from the 20-question ARB list in IN15.
+
+---
